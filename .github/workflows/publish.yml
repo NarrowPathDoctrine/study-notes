@@ -7,6 +7,11 @@ on:
     # Four times each hour; UK release times are interpreted in Python.
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
+    inputs:
+      scheduled_check:
+        description: "Run like a scheduled check; deploy only when the catalog changes"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -53,16 +58,16 @@ jobs:
           fi
 
       - name: Configure GitHub Pages
-        if: github.event_name != 'schedule' || steps.changes.outputs.changed == 'true'
+        if: (github.event_name != 'schedule' && !inputs.scheduled_check) || steps.changes.outputs.changed == 'true'
         uses: actions/configure-pages@v5
 
       - name: Upload website
-        if: github.event_name != 'schedule' || steps.changes.outputs.changed == 'true'
+        if: (github.event_name != 'schedule' && !inputs.scheduled_check) || steps.changes.outputs.changed == 'true'
         uses: actions/upload-pages-artifact@v4
         with:
           path: site
 
       - name: Deploy website
-        if: github.event_name != 'schedule' || steps.changes.outputs.changed == 'true'
+        if: (github.event_name != 'schedule' && !inputs.scheduled_check) || steps.changes.outputs.changed == 'true'
         id: deployment
         uses: actions/deploy-pages@v4
