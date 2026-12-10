@@ -9,11 +9,16 @@ on:
   workflow_dispatch:
     inputs:
       scheduled_check:
-        description: "Run like a scheduled check; deploy only when the catalog changes"
+        description: "Marks checks dispatched by the external scheduler"
+        type: boolean
+        default: false
+      force_deploy:
+        description: "Redeploy even when the live catalog is current"
         type: boolean
         default: false
 
 permissions:
+  actions: read
   contents: write
   pages: write
   id-token: write
@@ -57,17 +62,67 @@ jobs:
             echo 'changed=false' >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Check whether the live catalog needs deployment
+        id: pages_check
+        env:
+          FORCE_DEPLOY: ${{ github.event_name == 'push' || inputs.force_deploy || steps.changes.outputs.changed == 'true' }}
+        run: |
+          if [[ "$FORCE_DEPLOY" == true ]]; then
+            echo 'needed=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          live="$(mktemp)"
+          if curl --fail --silent --show-error --location --max-time 10 \
+              --header 'Cache-Control: no-cache' \
+              "https://narrowpathdoctrine.github.io/study-notes/data/studies.json?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+              --output "$live" && cmp -s site/data/studies.json "$live"; then
+            echo 'Live catalog is current; skipping Pages deployment.'
+            echo 'needed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Live catalog is behind or could not be checked; deploying.'
+            echo 'needed=true' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Configure GitHub Pages
-        if: (github.event_name != 'schedule' && !inputs.scheduled_check) || steps.changes.outputs.changed == 'true'
+        if: steps.pages_check.outputs.needed == 'true'
         uses: actions/configure-pages@v5
 
       - name: Upload website
-        if: (github.event_name != 'schedule' && !inputs.scheduled_check) || steps.changes.outputs.changed == 'true'
+        id: pages_upload
+        if: steps.pages_check.outputs.needed == 'true'
         uses: actions/upload-pages-artifact@v4
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: site
 
+      - name: Wait for this upload to appear in GitHub Actions
+        if: steps.pages_check.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.pages_upload.outputs.artifact_id }}
+          ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
+        run: |
+          if [[ ! "$ARTIFACT_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::The Pages upload did not return an artifact ID."
+            exit 1
+          fi
+          for attempt in {1..10}; do
+            if response="$(timeout 5s gh api \
+                "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$ARTIFACT_NAME")" &&
+                jq -e --arg id "$ARTIFACT_ID" --arg name "$ARTIFACT_NAME" \
+                  'any(.artifacts[]; (.id | tostring) == $id and .name == $name and .expired == false)' \
+                  <<< "$response" > /dev/null; then
+              echo "Current Pages upload is visible (artifact $ARTIFACT_ID)."
+              exit 0
+            fi
+            if [[ "$attempt" != 10 ]]; then sleep 3; fi
+          done
+          echo "::error::The Pages upload did not become visible in time. A later scheduled check will compare the live catalog and retry if it is behind."
+          exit 1
+
       - name: Deploy website
-        if: (github.event_name != 'schedule' && !inputs.scheduled_check) || steps.changes.outputs.changed == 'true'
+        if: steps.pages_check.outputs.needed == 'true'
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

@@ -37,8 +37,22 @@ def api(method: str, endpoint: str, payload: dict | None = None):
             **({"Content-Type": "application/json"} if body else {}),
         },
     )
-    with urlopen(req, timeout=25) as response:
-        return json.load(response)
+    # A check must survive brief GitHub API outages. Do not blindly retry
+    # writes: a timed-out release update may already have been accepted.
+    delays = (2, 5, 10, None) if method == "GET" else (None,)
+    for delay in delays:
+        try:
+            with urlopen(req, timeout=20) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            if delay is None or exc.code not in (429, 500, 502, 503, 504):
+                raise
+            print(f"GitHub API returned HTTP {exc.code}; retrying the check in {delay}s.")
+        except (URLError, TimeoutError, ConnectionError):
+            if delay is None:
+                raise
+            print(f"GitHub API connection interrupted; retrying the check in {delay}s.")
+        time.sleep(delay)
 
 def get_releases():
     result = []
