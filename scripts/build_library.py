@@ -20,6 +20,7 @@ TOKEN = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
 OUTPUT = Path(__file__).resolve().parents[1] / "site" / "data" / "studies.json"
 FIELD = re.compile(r"^\s*(youtube|publish\s*\(\s*uk\s*\)|topic|scripture|description)\s*:\s*(.*?)\s*$", re.I)
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+TRANSIENT_HTTP_ERRORS = (429, 500, 502, 503, 504)
 
 def api(method: str, endpoint: str, payload: dict | None = None):
     if not TOKEN:
@@ -45,7 +46,7 @@ def api(method: str, endpoint: str, payload: dict | None = None):
             with urlopen(req, timeout=20) as response:
                 return json.load(response)
         except HTTPError as exc:
-            if delay is None or exc.code not in (429, 500, 502, 503, 504):
+            if delay is None or exc.code not in TRANSIENT_HTTP_ERRORS:
                 raise
             print(f"GitHub API returned HTTP {exc.code}; retrying the check in {delay}s.")
         except (URLError, TimeoutError, ConnectionError):
@@ -122,6 +123,35 @@ def youtube_title(vid: str):
         print("YouTube metadata unavailable: " + str(exc))
         return None
 
+def publish_release(release: dict, asset: dict, title: str):
+    endpoint = "releases/" + str(release["id"])
+    try:
+        return api("PATCH", endpoint, {
+            "draft": False, "name": title, "prerelease": False,
+        })
+    except (HTTPError, URLError, TimeoutError, ConnectionError) as exc:
+        if isinstance(exc, HTTPError) and exc.code not in TRANSIENT_HTTP_ERRORS:
+            raise
+        # GitHub can publish the release and still return a 5xx or time out.
+        # Confirm the exact release and PDF before continuing; never replay
+        # the write here. If it is still a draft, leave the error visible.
+        for delay in (0, 2, 5):
+            if delay:
+                time.sleep(delay)
+            current = api("GET", endpoint)
+            current_asset = attached_pdf(current)
+            if (current.get("id") == release["id"]
+                    and current.get("tag_name") == release.get("tag_name")
+                    and current.get("draft") is False
+                    and current.get("prerelease") is False
+                    and current.get("published_at")
+                    and current_asset
+                    and current_asset.get("id") == asset["id"]):
+                print("GitHub reported a publish error, but the release and PDF are live: "
+                      + current["tag_name"])
+                return current
+        raise
+
 def publish_due(releases: list[dict], now: dt.datetime):
     for release in releases:
         if not release.get("draft"):
@@ -142,9 +172,7 @@ def publish_due(releases: list[dict], now: dt.datetime):
             print("Video still unavailable: " + tag)
             continue
         print("Publishing draft: " + tag)
-        changed = api("PATCH", "releases/" + str(release["id"]), {
-            "draft": False, "name": title, "prerelease": False
-        })
+        changed = publish_release(release, asset, title)
         release.update(changed)
         time.sleep(0.2)
     return releases
